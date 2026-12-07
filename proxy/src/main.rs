@@ -1,23 +1,23 @@
 // SPDX-License-Identifier: MIT
 
-//! HTTP -> vsock proxy (untrusted). Forwards request body bytes to the enclave vsock server and returns response bytes.
+//! TCP -> vsock proxy (untrusted). Relays raw bytes between the client's TCP connection and the enclave vsock server.
+//! The TLS session is end-to-end between the client and the enclave, so the proxy only sees TLS records.
 
-use anyhow::{Result, anyhow};
+use anyhow::Result;
 use clap::Parser;
-use std::io::{Read, Write};
-use tiny_http::{Header, Method, Response, Server, StatusCode};
+use std::io;
+use std::net::{Shutdown, TcpListener, TcpStream};
+use std::thread;
 use vsock::{VsockAddr, VsockStream};
-
-const LENGTH_PREFIX_SIZE: usize = 4;
 
 #[derive(Debug, Parser)]
 #[command(name = "rafwne-proxy")]
 struct Args {
-    /// Bind IP address for the HTTP server.
+    /// Bind IP address for the TCP server.
     #[arg(long, default_value = "127.0.0.1")]
     ip: String,
 
-    /// Bind port for the HTTP server.
+    /// Bind port for the TCP server.
     #[arg(long, default_value_t = 8080)]
     port: u16,
 
@@ -32,87 +32,55 @@ struct Args {
     /// Enclave vsock port to connect to.
     #[arg(long, default_value_t = 5000)]
     vsock_port: u32,
-
-    /// Vsock buffer size in bytes.
-    #[arg(long, default_value_t = 8192)]
-    vsock_buffer_size: usize,
 }
 
 fn main() -> Result<()> {
     let args = Args::parse();
     let bind = format!("{}:{}", args.ip, args.port);
-    let max_body_size = args.vsock_buffer_size - LENGTH_PREFIX_SIZE;
 
-    let server = Server::http(&bind).map_err(|e| anyhow!(e.to_string()))?;
+    let listener = TcpListener::bind(&bind)?;
     eprintln!(
-        "proxy listening on http://{bind} -> vsock cid={} port={} (buffer_size={}, max_body={})",
-        args.cid, args.vsock_port, args.vsock_buffer_size, max_body_size
+        "proxy listening on tcp://{bind} -> vsock cid={} port={}",
+        args.cid, args.vsock_port
     );
 
-    for mut req in server.incoming_requests() {
-        if req.method() != &Method::Post {
-            let _ = req.respond(
-                Response::from_string("only POST / supported").with_status_code(StatusCode(405)),
-            );
-            continue;
-        }
-
-        let mut body = Vec::new();
-        if req
-            .as_reader()
-            .take(max_body_size as u64)
-            .read_to_end(&mut body)
-            .is_err()
-        {
-            let _ = req.respond(
-                Response::from_string("failed to read request body")
-                    .with_status_code(StatusCode(400)),
-            );
-            continue;
-        }
-
-        match forward_to_enclave(args.cid, args.vsock_port, &body, args.vsock_buffer_size) {
-            Ok(resp_body) => {
-                let mut resp = Response::from_data(resp_body);
-                let hdr = Header::from_bytes(&b"content-type"[..], &b"application/json"[..])
-                    .map_err(|_| anyhow!("failed to build response header"))?;
-                resp.add_header(hdr);
-                let _ = req.respond(resp.with_status_code(StatusCode(200)));
-            }
+    for client in listener.incoming() {
+        let client = match client {
+            Ok(client) => client,
             Err(e) => {
-                let msg = format!("proxy error: {e}");
-                let _ = req.respond(Response::from_string(msg).with_status_code(StatusCode(502)));
+                eprintln!("proxy error: accept failed: {e}");
+                continue;
             }
-        }
+        };
+        let (cid, vsock_port) = (args.cid, args.vsock_port);
+        thread::spawn(move || {
+            if let Err(e) = relay(client, cid, vsock_port) {
+                eprintln!("proxy error: {e}");
+            }
+        });
     }
 
     Ok(())
 }
 
-fn forward_to_enclave(cid: u32, port: u32, body: &[u8], buffer_size: usize) -> Result<Vec<u8>> {
+/// Relay bytes in both directions until both sides have closed.
+fn relay(client: TcpStream, cid: u32, port: u32) -> Result<()> {
     let addr = VsockAddr::new(cid, port);
-    let mut stream = VsockStream::connect(&addr)?;
+    let enclave = VsockStream::connect(&addr)?;
 
-    // Write request with 4-byte big-endian length prefix
-    let req_len = body.len() as u32;
-    stream.write_all(&req_len.to_be_bytes())?;
-    stream.write_all(body)?;
+    let (mut client_rx, mut client_tx) = (client.try_clone()?, client);
+    let (mut enclave_rx, mut enclave_tx) = (enclave.try_clone()?, enclave);
 
-    // Read 4-byte big-endian length prefix for response
-    let mut len_buf = [0u8; LENGTH_PREFIX_SIZE];
-    stream.read_exact(&mut len_buf)?;
-    let resp_len = u32::from_be_bytes(len_buf) as usize;
+    // client -> enclave
+    let upstream = thread::spawn(move || {
+        let _ = io::copy(&mut client_rx, &mut enclave_tx);
+        let _ = enclave_tx.shutdown(Shutdown::Write);
+    });
 
-    if resp_len > buffer_size - LENGTH_PREFIX_SIZE {
-        return Err(anyhow!(
-            "response too large: {} > {}",
-            resp_len,
-            buffer_size - LENGTH_PREFIX_SIZE
-        ));
-    }
+    // enclave -> client
+    let _ = io::copy(&mut enclave_rx, &mut client_tx);
+    let _ = client_tx.shutdown(Shutdown::Write);
 
-    // Read the exact amount of data
-    let mut buf = vec![0u8; resp_len];
-    stream.read_exact(&mut buf)?;
-    Ok(buf)
+    let _ = upstream.join();
+    Ok(())
 }

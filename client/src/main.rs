@@ -3,16 +3,21 @@
 //! This is the main client program.
 
 use anyhow::{Result, anyhow};
-use aws_lc_rs::agreement::{self, ECDH_P256, EphemeralPrivateKey};
-use aws_lc_rs::rand::SystemRandom;
+use rustls::{ClientConnection, Stream};
 use serde::Deserialize;
 use std::collections::BTreeMap;
 use std::fs;
-use std::io::Read;
+use std::io::{Read, Write};
+use std::net::TcpStream;
 
 mod attestation;
-mod crypto;
+mod tls;
 mod types;
+
+const LENGTH_PREFIX_SIZE: usize = 4;
+
+/// Upper bound on a response message, so the peer cannot make us allocate arbitrarily.
+const MAX_RESPONSE_SIZE: usize = 64 * 1024;
 
 #[derive(Debug, Deserialize)]
 struct ClientConfig {
@@ -36,14 +41,28 @@ fn parse_pcrs(cfg: &ClientConfig) -> Result<BTreeMap<u32, Vec<u8>>> {
     Ok(out)
 }
 
-fn post_json(server: &str, body: &str) -> Result<String> {
-    let url = format!("http://{server}/");
-    let mut resp = ureq::post(&url)
-        .content_type("application/json")
-        .send(body)?;
-    let mut out = String::new();
-    resp.body_mut().as_reader().read_to_string(&mut out)?;
-    Ok(out)
+/// Send one request and read one response over the TLS session.
+/// Each message is a 4-byte big-endian length prefix followed by JSON.
+fn call(tls: &mut (impl Read + Write), request: &types::Request) -> Result<types::Response> {
+    let body = request.to_json()?;
+    let mut frame = Vec::with_capacity(LENGTH_PREFIX_SIZE + body.len());
+    frame.extend_from_slice(&(body.len() as u32).to_be_bytes());
+    frame.extend_from_slice(body.as_bytes());
+    tls.write_all(&frame)?;
+    tls.flush()?;
+
+    let mut len_buf = [0u8; LENGTH_PREFIX_SIZE];
+    tls.read_exact(&mut len_buf)?;
+    let resp_len = u32::from_be_bytes(len_buf) as usize;
+    if resp_len > MAX_RESPONSE_SIZE {
+        return Err(anyhow!(
+            "response too large: {resp_len} > {MAX_RESPONSE_SIZE}"
+        ));
+    }
+
+    let mut buf = vec![0u8; resp_len];
+    tls.read_exact(&mut buf)?;
+    types::Response::from_json(std::str::from_utf8(&buf)?)
 }
 
 fn main() -> Result<()> {
@@ -58,64 +77,36 @@ fn main() -> Result<()> {
 
     let server = format!("{}:{}", cfg.server_ip, cfg.server_port);
 
-    // 1. Init
-    let init_req = types::Request::Init.to_json()?;
-    let init_resp = post_json(&server, &init_req)?;
-    let init_resp: types::Response = types::Response::from_json(&init_resp)?;
-    let (session_id, enclave_pub_b64) = match init_resp {
-        types::Response::Init {
-            session_id,
-            enclave_pubkey_b64,
-        } => (session_id, enclave_pubkey_b64),
-        types::Response::Error { error } => return Err(anyhow!("init failed: {error}")),
-        other => return Err(anyhow!("unexpected init response: {other:?}")),
-    };
-    println!("session_id={session_id}");
-
-    let enclave_pub_bytes = crypto::b64_decode(&enclave_pub_b64)?;
-
-    // 2. Client ephemeral P-256 keypair + ECDH
-    let rng = SystemRandom::new();
-    let client_priv = EphemeralPrivateKey::generate(&ECDH_P256, &rng)
-        .map_err(|_| anyhow!("P-256 key generation failed"))?;
-    let client_pub_key = client_priv
-        .compute_public_key()
-        .map_err(|_| anyhow!("compute public key failed"))?;
-    let client_pub_bytes = client_pub_key.as_ref().to_vec();
-
-    let enclave_peer = agreement::UnparsedPublicKey::new(&ECDH_P256, &enclave_pub_bytes);
-    let shared = agreement::agree_ephemeral(
-        client_priv,
-        enclave_peer,
-        anyhow!("ECDH agreement failed"),
-        |secret| Ok(secret.to_vec()),
-    )?;
-
-    let sk = crypto::derive_key(&shared, b"SK");
-    let mk = crypto::derive_key(&shared, b"MK");
-    let vk = crypto::derive_key(&shared, b"VK");
-
-    // expected user_data = SHA256(client_pub || enclave_pub || VK)
-    let mut ud_buf = Vec::new();
-    ud_buf.extend_from_slice(&client_pub_bytes);
-    ud_buf.extend_from_slice(&enclave_pub_bytes);
-    ud_buf.extend_from_slice(&vk);
-    let expected_user_data = crypto::sha256(&ud_buf);
-
-    // 3. KeyExchange -> attestation doc
-    let ke_req = types::Request::KeyExchange {
-        session_id: session_id.clone(),
-        client_pubkey_b64: crypto::b64_encode(&client_pub_bytes),
+    // 1. TLS 1.3 handshake with the enclave. The proxy only relays the bytes.
+    let mut sock = TcpStream::connect(&server)?;
+    let mut conn = ClientConnection::new(tls::client_config()?, tls::server_name()?)?;
+    while conn.is_handshaking() {
+        conn.complete_io(&mut sock)?;
     }
-    .to_json()?;
-    let ke_resp = post_json(&server, &ke_req)?;
-    let ke_resp: types::Response = types::Response::from_json(&ke_resp)?;
-    let att_doc_b64 = match ke_resp {
-        types::Response::KeyExchange {
+    println!(
+        "TLS handshake: OK (version={:?}, key_exchange={:?}, cipher_suite={:?})",
+        conn.protocol_version()
+            .ok_or_else(|| anyhow!("TLS version not negotiated"))?,
+        conn.negotiated_key_exchange_group()
+            .ok_or_else(|| anyhow!("key exchange group not negotiated"))?
+            .name(),
+        conn.negotiated_cipher_suite()
+            .ok_or_else(|| anyhow!("cipher suite not negotiated"))?
+            .suite(),
+    );
+
+    // 2. expected user_data = TLS exporter of this session.
+    // The peer is not authenticated yet: nothing secret may be sent before step 4 succeeds.
+    let expected_user_data = tls::attestation_binding(&conn)?;
+    let mut tls = Stream::new(&mut conn, &mut sock);
+
+    // 3. Attest -> attestation doc
+    let att_doc_b64 = match call(&mut tls, &types::Request::Attest { nonce_b64: None })? {
+        types::Response::Attest {
             attestation_document_b64,
         } => attestation_document_b64,
-        types::Response::Error { error } => return Err(anyhow!("keyexchange failed: {error}")),
-        other => return Err(anyhow!("unexpected keyexchange response: {other:?}")),
+        types::Response::Error { error } => return Err(anyhow!("attest failed: {error}")),
+        other => return Err(anyhow!("unexpected attest response: {other:?}")),
     };
     if print_attestation_json {
         let json = attestation::attestation_payload_json(&att_doc_b64)?;
@@ -137,82 +128,22 @@ fn main() -> Result<()> {
     .map_err(|e| anyhow!("attestation verification failed: {e}"))?;
     println!("attestation verification: OK");
 
-    // 5. Encrypt and send add request (100 + 200) using SK, receive sum encrypted with MK
+    // 5. Send add request (100 + 200) over the attested TLS session
     let x: u32 = 100;
     let y: u32 = 200;
-    println!("plaintext x={x}, y={y}");
+    println!("x={x}, y={y}");
 
-    let x_nonce = crypto::random_bytes(12)?;
-    let y_nonce = crypto::random_bytes(12)?;
-
-    let x_ct = crypto::aes128gcm_encrypt(&sk[..16], &x_nonce, &x.to_le_bytes())?;
-    let y_ct = crypto::aes128gcm_encrypt(&sk[..16], &y_nonce, &y.to_le_bytes())?;
-    println!(
-        "encrypted x_ct_b64={}, y_ct_b64={}",
-        crypto::b64_encode(&x_ct),
-        crypto::b64_encode(&y_ct)
-    );
-
-    let add_req = types::Request::Add {
-        session_id: session_id.clone(),
-        x: types::EncryptedBlob {
-            nonce_b64: crypto::b64_encode(&x_nonce),
-            ciphertext_b64: crypto::b64_encode(&x_ct),
-        },
-        y: types::EncryptedBlob {
-            nonce_b64: crypto::b64_encode(&y_nonce),
-            ciphertext_b64: crypto::b64_encode(&y_ct),
-        },
-    }
-    .to_json()?;
-    let add_resp = post_json(&server, &add_req)?;
-    let add_resp: types::Response = types::Response::from_json(&add_resp)?;
-
-    let sum_blob = match add_resp {
+    let sum = match call(&mut tls, &types::Request::Add { x, y })? {
         types::Response::Add { sum } => sum,
         types::Response::Error { error } => return Err(anyhow!("add failed: {error}")),
         other => return Err(anyhow!("unexpected add response: {other:?}")),
     };
+    println!("sum={sum}");
 
-    let sum_nonce = crypto::b64_decode(&sum_blob.nonce_b64)?;
-    let sum_ct = crypto::b64_decode(&sum_blob.ciphertext_b64)?;
-    let sum_pt = crypto::aes128gcm_decrypt(&mk[..16], &sum_nonce, &sum_ct)?;
-    println!("encrypted sum_ct_b64={}", crypto::b64_encode(&sum_ct));
-    let sum = u32::from_le_bytes(
-        sum_pt
-            .try_into()
-            .map_err(|_| anyhow!("bad sum plaintext size"))?,
-    );
-    println!("decrypted sum={sum}");
-
-    // 6. Close (challenge-response)
-    // 6a. Request close challenge
-    let challenge_req = types::Request::CloseChallenge {
-        session_id: session_id.clone(),
-    }
-    .to_json()?;
-    let challenge_resp = post_json(&server, &challenge_req)?;
-    let challenge_resp: types::Response = types::Response::from_json(&challenge_resp)?;
-    let challenge = match challenge_resp {
-        types::Response::CloseChallenge { challenge_b64 } => crypto::b64_decode(&challenge_b64)?,
-        types::Response::Error { error } => return Err(anyhow!("close-challenge failed: {error}")),
-        other => return Err(anyhow!("unexpected close-challenge response: {other:?}")),
-    };
-
-    // 6b. Compute response = HMAC-SHA256(SK, challenge) and send close
-    let response = crypto::hmac_sha256(&sk, &challenge);
-    let close_req = types::Request::Close {
-        session_id: session_id.clone(),
-        response_b64: crypto::b64_encode(&response),
-    }
-    .to_json()?;
-    let close_resp = post_json(&server, &close_req)?;
-    let close_resp: types::Response = types::Response::from_json(&close_resp)?;
-    match close_resp {
-        types::Response::CloseOk {} => println!("session closed"),
-        types::Response::Error { error } => return Err(anyhow!("close failed: {error}")),
-        other => return Err(anyhow!("unexpected close response: {other:?}")),
-    }
+    // 6. Close the TLS session
+    conn.send_close_notify();
+    conn.complete_io(&mut sock)?;
+    println!("session closed");
 
     Ok(())
 }

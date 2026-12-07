@@ -6,9 +6,11 @@ operations, and attestation verification flow of **Humane-RAFW-NE** in detail.
 ## High-Level Overview
 
 Humane-RAFW-NE implements a minimal but complete
-**handshake → remote attestation → API call via secure channel** flow on top of
-AWS Nitro Enclaves. The system consists of three application components
-(client / proxy / enclave) that communicate through two transport layers:
+**TLS handshake → remote attestation → API call via secure channel** flow on
+top of AWS Nitro Enclaves. The system consists of three application components
+(client / proxy / enclave). The client and the enclave share an end-to-end
+TLS 1.3 session with post-quantum hybrid key exchange; the proxy relays it
+without being able to read it:
 
 ```mermaid
 graph TD
@@ -25,8 +27,8 @@ graph TD
     NHV["Nitro Hypervisor"]
   end
 
-  Client <-- "HTTP/JSON" --> Proxy
-  Proxy <-- "vsock<br>(length-prefixed JSON)" --> EAP
+  Client <-- "TCP<br>(TLS records)" --> Proxy
+  Proxy <-- "vsock<br>(TLS records)" --> EAP
   MG -. "Nitro CLI" .-> NHV
   MG -.-> Proxy
   EAP -. "NSM API" .-> NHV
@@ -45,26 +47,30 @@ graph TD
 
 | Layer | Transport | Trust |
 | ----- | --------- | ----- |
-| Client ↔ Proxy | HTTP POST (`application/json`) | Untrusted network — confidentiality/authenticity are provided at the application layer by AES-GCM once the session keys are established via ECDH + attestation verification |
-| Proxy ↔ Enclave | AF_VSOCK with 4-byte big-endian length prefix | Hypervisor-level channel (no network stack); provided by the Nitro System |
+| Client ↔ Enclave | TLS 1.3 (X25519MLKEM768) carrying length-prefixed JSON | End-to-end secure channel — confidentiality/integrity are provided by TLS; the enclave is authenticated by an attestation document bound to the TLS session |
+| Client ↔ Proxy | TCP | Untrusted network — carries only TLS records |
+| Proxy ↔ Enclave | AF_VSOCK | Hypervisor-level channel (no network stack); provided by the Nitro System — carries only TLS records |
 
-- **Client ↔ Proxy** — Standard HTTP. All requests are `POST /` with
-  `Content-Type: application/json`. Responses are `200 OK` with
-  `Content-Type: application/json`.
-- **Proxy ↔ Enclave** — AF_VSOCK (virtio socket). Each message is framed with a
+- **Client ↔ Proxy** — Plain TCP. The proxy does not interpret the byte
+  stream.
+- **Proxy ↔ Enclave** — AF_VSOCK (virtio socket). The proxy opens one vsock
+  connection per client TCP connection and relays bytes in both directions
+  until both sides have closed.
+- **Client ↔ Enclave** — TLS 1.3, terminated inside the enclave. Within the
+  TLS session, each message is framed with a
   **4-byte big-endian length prefix** followed by the JSON payload:
 
 ```mermaid
 ---
-title: "VSOCK Packet"
+title: "Message Frame (TLS application data)"
 ---
 packet
   0-3: "Length (uint32 BE)"
   4-63: "JSON payload (N bytes)"
 ```
 
-The proxy opens a new vsock connection for each HTTP request, writes one request
-frame, reads one response frame, and closes the connection.
+A session is a TLS session: it lasts as long as its underlying TCP/vsock
+connection.
 
 ## Some Features of AWS Nitro System
 
@@ -143,61 +149,60 @@ between propositions and types, between proofs and programs, and so forth.
 ### 1. Enclave (`rafwne-enclave`)
 
 The enclave binary runs inside the Nitro Enclave VM. It listens on an AF_VSOCK
-port (default `5000`) and processes length-prefixed JSON messages in a
-synchronous request-response loop.
+port (default `5000`), terminates TLS on each accepted connection, and
+processes length-prefixed JSON messages in a synchronous request-response
+loop. Each connection is served on its own thread.
 
 #### Key responsibilities
 
-- **Session management** — each client session gets a unique ID (16 random
-  bytes, base64url-encoded) and an ephemeral ECDH P-256 keypair. Sessions are
-  stored in a global `HashMap<String, Session>` behind a `Mutex`.
-- **ECDH key exchange** — on `KeyExchange`, the enclave computes the shared
-  secret with the client's public key, then derives three symmetric keys via
-  HMAC-SHA256:
-  - **SK** (Session Key) — used by the client to encrypt inputs
-  - **MK** (MAC Key) — used by the enclave to encrypt outputs (the name is
-    historical; it serves as an AES-128-GCM encryption key, not a standalone
-    MAC)
-  - **VK** (Verification Key) — bound into the attestation document
-- **Attestation** — after key exchange, the enclave requests an attestation
-  document from the Nitro Secure Module (NSM). The `user_data` field is set to
-  `SHA-256(client_pub || enclave_pub || VK)`, binding the attestation to the
-  specific session.
-- **Addition API** — the `Add` request decrypts two AES-128-GCM ciphertexts
-  (using SK), adds the underlying `u32` values, encrypts the result (using MK),
-  and returns it.
-- **Entropy** — all random bytes (session IDs, nonces, ECDH private keys) are
-  sourced from the NSM hardware RNG via `nsm_process_request(GetRandom)`.
+- **TLS termination** — at startup, the enclave generates a key pair and a
+  self-signed certificate, and builds a TLS configuration that accepts only
+  TLS 1.3 with the X25519MLKEM768 hybrid key exchange. The certificate carries
+  no trust by itself; it only serves to complete the TLS handshake.
+- **Session management** — a session is a TLS session, which lives as long as
+  its vsock connection. The session keys are held by the TLS stack.
+- **Attestation** — on `Attest`, the enclave requests an attestation document
+  from the Nitro Secure Module (NSM). The `user_data` field is set to the TLS
+  exporter value of the session, binding the attestation to the specific
+  session.
+- **Addition API** — the `Add` request adds two `u32` values and returns the
+  result. Both travel as TLS application data.
+- **Entropy** — attestation nonces are sourced from the NSM hardware RNG via
+  `nsm_process_request(GetRandom)`. TLS key material is generated by the
+  random generator of AWS-LC, which is seeded by the enclave kernel.
 
 ### 2. Proxy (`rafwne-proxy`)
 
-The proxy is a lightweight, **untrusted** HTTP-to-vsock bridge that runs on the
-parent EC2 instance. It accepts `POST /` requests, forwards the raw JSON body to
-the enclave over vsock, and returns the enclave's response.
+The proxy is a lightweight, **untrusted** TCP-to-vsock relay that runs on the
+parent EC2 instance. It accepts TCP connections and relays the raw byte stream
+to and from the enclave over vsock. Since TLS is terminated inside the
+enclave, the proxy only ever handles TLS records.
 
 #### Key characteristics
 
-- Stateless — opens a new vsock connection per HTTP request.
-- Uses `tiny_http` for the HTTP server.
-- Enforces a configurable maximum body size derived from `--vsock-buffer-size`.
-- Returns HTTP 502 on vsock errors.
+- Stateless — opens one vsock connection per client TCP connection.
+- Uses only the TCP listener of the standard library.
+- Relays the byte stream as-is, without interpreting it.
+- Closes the client connection on vsock errors.
 
 ### 3. Client (`rafwne-client`)
 
 The client orchestrates the full protocol flow:
 
-1. session init
-2. ECDH key exchange
-3. attestation
-4. verification
-5. addition API call
-6. session close
+1. TLS handshake
+2. attestation
+3. verification
+4. addition API call
+5. session close
 
 #### Key responsibilities
 
-- **ECDH** — generates an ephemeral P-256 keypair and computes the shared
-  secret with the enclave's public key.
-- **Key derivation** — derives SK, MK, VK identically to the enclave.
+- **TLS handshake** — connects to the proxy over TCP and performs a TLS 1.3
+  handshake with the enclave, offering only X25519MLKEM768. The server
+  certificate is accepted without validation (only the handshake signature
+  is checked), so at this point the peer is **not authenticated yet**.
+- **Exporter** — derives the TLS exporter value of the session, identically
+  to the enclave.
 - **Attestation verification** (`attestation.rs`):
   1. Decodes the COSE_Sign1 envelope.
   2. Parses the CBOR attestation payload.
@@ -205,9 +210,9 @@ The client orchestrates the full protocol flow:
      the leaf.
   4. Verifies the COSE signature using the leaf certificate's public key.
   5. Checks PCR values (PCR0, PCR1, PCR2) against expected values from `client-configs.json`.
-  6. Checks that `user_data == SHA-256(client_pub || enclave_pub || VK)`.
-- **Addition API call** — encrypts inputs with AES-128-GCM (SK), sends the
-  `Add` request, decrypts the result with MK.
+  6. Checks that `user_data` equals the TLS exporter value of the session.
+- **Addition API call** — only after the attestation verification succeeds,
+  sends the `Add` request over the TLS session and reads the result.
 
 ## Wire Protocol
 
@@ -215,44 +220,30 @@ The client orchestrates the full protocol flow:
 
 All messages are JSON objects with a `"type"` field (kebab-case) that determines
 the variant. Both `Request` and `Response` use Serde's internally-tagged
-representation (`#[serde(tag = "type")]`).
+representation (`#[serde(tag = "type")]`). They are exchanged as TLS
+application data, so the proxy never sees them.
 
 #### Requests (Client → Enclave)
 
 | Type | Fields | Description |
 | ---- | ------ | ----------- |
-| `init` | *(none)* | Start a new session |
-| `key-exchange` | `session_id`, `client_pubkey_b64` | Complete ECDH and request attestation |
-| `add` | `session_id`, `x: EncryptedBlob`, `y: EncryptedBlob` | Addition |
-| `close-challenge` | `session_id` | Request a close challenge (step 1) |
-| `close` | `session_id`, `response_b64` | Close session with challenge response (step 2) |
-| `attest` | `session_id?`, `user_data_b64?`, `nonce_b64?` | Request an attestation document on demand |
+| `attest` | `nonce_b64?` | Request an attestation document bound to this TLS session |
+| `add` | `x: u32`, `y: u32` | Addition |
 
 #### Responses (Enclave → Client)
 
 | Type | Fields | Description |
 | ---- | ------ | ----------- |
-| `init` | `session_id`, `enclave_pubkey_b64` | Session created |
-| `key-exchange` | `attestation_document_b64` | Attestation document (COSE_Sign1, base64) |
-| `add` | `sum: EncryptedBlob` | Encrypted result |
-| `close-challenge` | `challenge_b64` | 32-byte random challenge (base64) |
-| `close-ok` | *(none)* | Session closed |
-| `attest` | `attestation_document_b64` | Attestation document |
+| `attest` | `attestation_document_b64` | Attestation document (COSE_Sign1, base64) |
+| `add` | `sum: u32` | Result |
 | `error` | `error` | Error message string |
 
-#### EncryptedBlob
-
-```json
-{
-  "nonce_b64": "<base64 of 12-byte AES-GCM nonce>",
-  "ciphertext_b64": "<base64 of ciphertext + 16-byte GCM tag>"
-}
-```
+The client ends the session with a TLS `close_notify` alert.
 
 ## Protocol Flow
 
 The complete session lifecycle consists of five phases:
-**Init → Key Exchange → Attestation Verification → API Call → Close**.
+**TLS Handshake → Attestation → Attestation Verification → API Call → Close**.
 
 ### End-to-End Sequence Diagram
 
@@ -263,149 +254,112 @@ sequenceDiagram
     participant E as Enclave
     participant N as NSM (Nitro Secure Module)
 
-    Note over C,E: Phase 1 — Session Initialization
+    Note over E: At startup: generate a key pair and<br/>a self-signed certificate
 
-    C->>P: POST / {"type":"init"}
-    P->>E: vsock: {"type":"init"}
-    E->>N: GetRandom (16 bytes for session ID)
-    N-->>E: random bytes
-    E->>N: GetRandom (32 bytes for ECDH private key)
-    N-->>E: random bytes
-    Note over E: Generate P-256 keypair<br/>(entropy from NSM)
-    E-->>P: {"type":"init", "session_id":"...", "enclave_pubkey_b64":"..."}
-    P-->>C: HTTP 200 (same JSON)
+    Note over C,E: Phase 1 — TLS 1.3 Handshake (relayed by the proxy)
 
-    Note over C,E: Phase 2 — ECDH Key Exchange
+    C->>P: TCP connect
+    P->>E: vsock connect
+    C->>E: ClientHello (key_share = X25519MLKEM768)
+    E-->>C: ServerHello (key_share = X25519MLKEM768)
+    E-->>C: EncryptedExtensions, Certificate, CertificateVerify, Finished
+    Note over C: Accept the certificate without validation<br/>(the peer is not authenticated yet)
+    C->>E: Finished
+    Note over C: Compute expected_user_data =<br/>TLS-Exporter(label, "", 32)
+    Note over E: Compute user_data =<br/>TLS-Exporter(label, "", 32)
 
-    Note over C: Generate ephemeral P-256 keypair<br/>(OS randomness)
-    Note over C: Compute shared_secret = ECDH(client_priv, enclave_pub)
-    Note over C: Derive SK = HMAC-SHA256(shared_secret, "SK")<br/>Derive MK = HMAC-SHA256(shared_secret, "MK")<br/>Derive VK = HMAC-SHA256(shared_secret, "VK")
-    Note over C: Compute expected_user_data =<br/>SHA-256(client_pub ‖ enclave_pub ‖ VK)
+    Note over C,E: Phase 2 — Attestation (TLS application data)
 
-    C->>P: POST / {"type":"key-exchange", "session_id":"...", "client_pubkey_b64":"..."}
-    P->>E: vsock: (same JSON)
-    Note over E: Compute shared_secret = ECDH(enclave_priv, client_pub)
-    Note over E: Derive SK, MK, VK (same as client)
-    Note over E: Compute user_data =<br/>SHA-256(client_pub || enclave_pub || VK)
+    C->>E: {"type":"attest"}
     E->>N: GetRandom (64 bytes for nonce)
     N-->>E: random bytes
     E->>N: Attestation(user_data, nonce)
     N-->>E: COSE_Sign1 attestation document
-    E-->>P: {"type":"key-exchange", "attestation_document_b64":"..."}
-    P-->>C: HTTP 200 (same JSON)
+    E-->>C: {"type":"attest", "attestation_document_b64":"..."}
 
     Note over C,E: Phase 3 — Attestation Verification (client-side)
 
     Note over C: 1. Decode COSE_Sign1 envelope<br/>2. Parse CBOR attestation payload<br/>3. Verify X.509 chain: root CA → cabundle → leaf<br/>4. Verify COSE signature with leaf public key<br/>5. Check PCR0, PCR1, PCR2 against expected values<br/>6. Check user_data == expected_user_data
 
-    Note over C,E: Phase 4 — API Call (Add)
+    Note over C,E: Phase 4 — API Call (Add, TLS application data)
 
-    Note over C: Encrypt x with AES-128-GCM(SK[0..16] (first 16 bytes), nonce_x)<br/>Encrypt y with AES-128-GCM(SK[0..16], nonce_y)
-    C->>P: POST / {"type":"add", "session_id":"...", "x":{...}, "y":{...}}
-    P->>E: vsock: (same JSON)
-    Note over E: Decrypt x, y with SK
+    C->>E: {"type":"add", "x":100, "y":200}
     Note over E: Compute sum = x + y
-    E->>N: GetRandom (12 bytes for nonce)
-    N-->>E: random bytes
-    Note over E: Encrypt sum with AES-128-GCM(MK[0..16], nonce_sum)
-    E-->>P: {"type":"add", "sum":{...}}
-    P-->>C: HTTP 200 (same JSON)
-    Note over C: Decrypt sum with MK
+    E-->>C: {"type":"add", "sum":300}
 
-    Note over C,E: Phase 5 — Session Close (Challenge-Response)
+    Note over C,E: Phase 5 — Session Close
 
-    C->>P: POST / {"type":"close-challenge", "session_id":"..."}
-    P->>E: vsock: (same JSON)
-    E->>N: GetRandom (32 bytes for challenge)
-    N-->>E: random bytes
-    Note over E: Store challenge in session
-    E-->>P: {"type":"close-challenge", "challenge_b64":"..."}
-    P-->>C: HTTP 200 (same JSON)
-
-    Note over C: Compute response =<br/>HMAC-SHA256(SK, challenge)
-    C->>P: POST / {"type":"close", "session_id":"...", "response_b64":"..."}
-    P->>E: vsock: (same JSON)
-    Note over E: Verify HMAC-SHA256(SK, challenge) == response
-    Note over E: Delete session (wipe keys)
-    E-->>P: {"type":"close-ok"}
-    P-->>C: HTTP 200 (same JSON)
+    C->>E: close_notify
+    E-->>C: close_notify
+    Note over E: Drop the TLS session (wipe keys)
 ```
 
 ## Cryptographic Details
 
-### ECDH Key Exchange
+### TLS
 
 | Parameter | Value |
 | --------- | ----- |
-| Curve | NIST P-256 (secp256r1) |
-| Public key encoding | Uncompressed SEC1 (65 bytes: `04 \|\| x \|\| y`) |
-| Shared secret | Raw x-coordinate of the ECDH result (32 bytes) |
+| Protocol version | TLS 1.3 only |
+| Key exchange group | X25519MLKEM768 only (hybrid of X25519 and ML-KEM-768) |
+| Cipher suites | `TLS_AES_256_GCM_SHA384`, `TLS_AES_128_GCM_SHA256`, `TLS_CHACHA20_POLY1305_SHA256` |
+| Server certificate | Self-signed, generated at enclave startup; not validated by the client |
+| Client authentication | None |
+| Session resumption / 0-RTT | Disabled |
+| Implementation | `rustls` with the `aws-lc-rs` cryptography provider |
 
-Both the client and the enclave independently compute the same shared secret:
+Both endpoints offer X25519MLKEM768 as their only key exchange group, so a
+handshake fails rather than falling back to a classical-only key exchange.
+The shared secret combines the results of X25519 and ML-KEM-768 and stays
+secret as long as either of the two remains unbroken.
+
+### TLS Exporter
+
+Both endpoints derive the same 32-byte value from the TLS session through the
+exporter interface (RFC 8446, Section 7.5):
 
 ```text
-shared_secret = ECDH(own_private_key, peer_public_key)
-              = x-coordinate of (own_private_key × peer_public_key)
+exporter = TLS-Exporter(label, context, length)
 ```
-
-### Key Derivation
-
-Three 32-byte symmetric keys are derived from the shared secret using
-HMAC-SHA256 with fixed labels:
-
-- $\mathtt{SK} := \mathtt{HMAC\_SHA256}\left(\mathtt{shared\_secret}, \mathtt{"SK"}\right)$
-  (Session Key) — Client encrypts requests
-- $\mathtt{MK} := \mathtt{HMAC\_SHA256}\left(\mathtt{shared\_secret}, \mathtt{"MK"}\right)$
-  (MAC Key) — Enclave encrypts responses
-- $\mathtt{VK} := \mathtt{HMAC\_SHA256}\left(\mathtt{shared\_secret}, \mathtt{"VK"}\right)$
-  (Verify Key) — bound into attestation
-
-Only the first 16 bytes of SK and MK are used as AES-128-GCM keys. VK is used
-in its entirety for attestation binding.
-
-### Symmetric Encryption
 
 | Parameter | Value |
 | --------- | ----- |
-| Algorithm | AES-128-GCM |
-| Key size | 128 bits (first 16 bytes of SK or MK) |
-| Nonce size | 96 bits (12 bytes) |
-| Tag size | 128 bits (16 bytes, appended to ciphertext) |
-| AAD | Empty |
-| Plaintext encoding | `u32` values are serialized as **4-byte little-endian** before encryption |
+| Label | `EXPERIMENTAL-Humane-RAFW-NE-attestation` |
+| Context | Empty |
+| Length | 32 bytes |
 
-**Directionality of keys:**
+The exporter value is derived from the exporter master secret, which depends
+on the key exchange result and on the hash of the whole handshake transcript.
+It is therefore:
 
-- **SK** — used by the **client** to encrypt request payloads (e.g., `x` and
-  `y` in `Add`). The enclave decrypts with SK.
-- **MK** — used by the **enclave** to encrypt response payloads (e.g., `sum` in
-  `Add`). The client decrypts with MK.
-
-Nonces are generated randomly: the client uses OS-provided CSPRNG
-(`aws_lc_rs::rand::SystemRandom`); the enclave uses the HWRNG via NSM.
+1. **Unique to the TLS session** — two distinct handshakes yield different
+   values.
+2. **Known only to the two endpoints** of that session.
+3. **Independent of the traffic keys** — disclosing it (e.g., by publishing an
+   attestation document) does not help to decrypt the session.
 
 ### Attestation Binding (user_data)
 
 The attestation document's `user_data` field is set to:
 
 ```text
-user_data = SHA-256(client_pub || enclave_pub || VK)
+user_data = exporter
 ```
 
-where `client_pub` and `enclave_pub` are uncompressed SEC1 public keys (65
-bytes each), and `VK` is the 32-byte verification key. This binds the
-attestation to:
+The client independently derives the same value from its own end of the TLS
+session and verifies it matches the one in the attestation document. A match
+proves that the TLS session the client is using terminates inside the attested
+enclave.
 
-1. **Both parties' identities** (public keys)
-2. **The shared secret** (through VK, which is derived from the ECDH shared secret)
-
-The client independently computes the same `user_data` value and verifies it
-matches the one in the attestation document.
+If an attacker (e.g., the proxy) terminates the client's TLS session itself
+and opens a second TLS session to the enclave, the two sessions have different
+exporter values. The enclave only attests to the exporter value of the second
+session, which the client rejects.
 
 ## Attestation Verification
 
 The client performs the following checks on the attestation document returned
-by the `key-exchange` response:
+by the `attest` response:
 
 ### Attestation Document Structure
 
@@ -442,7 +396,7 @@ flowchart TD
     H --> H1[Check PCR0 == expected PCR0]
     H1 --> H2[Check PCR1 == expected PCR1]
     H2 --> H3[Check PCR2 == expected PCR2]
-    H3 --> H4["Check user_data ==<br/>SHA-256(client_pub || enclave_pub || VK)"]
+    H3 --> H4["Check user_data ==<br/>TLS exporter value"]
 
     F3 --> I{All checks pass?}
     G2 --> I
@@ -480,27 +434,25 @@ hex strings.
 
 ## On-Demand Attestation (`attest` Request)
 
-In addition to the attestation returned during key exchange, the client can
-request a fresh attestation document at any time using the `attest` request
-type:
+The client can request a fresh attestation document at any time during the
+session using the `attest` request type:
 
 ```json
 {
   "type": "attest",
-  "session_id": "...",
-  "user_data_b64": null,
   "nonce_b64": null
 }
 ```
 
-Behavior depends on which optional fields are provided:
+Behavior depends on whether the optional field is provided:
 
-| `user_data_b64` | `nonce_b64` | Behavior |
-| --------------- | ----------- | -------- |
-| provided | provided | Use both as-is (`session_id` is ignored) |
-| omitted | omitted | `session_id` required; enclave computes `user_data = SHA-256(client_pub \|\| enclave_pub \|\| VK)` and generates a random nonce |
-| provided | omitted | `session_id` required; enclave generates a random nonce |
-| omitted | provided | `session_id` required; enclave computes `user_data` from session |
+| `nonce_b64` | Behavior |
+| ----------- | -------- |
+| provided | Used as the `nonce` of the attestation document |
+| omitted | The enclave generates a random nonce |
+
+`user_data` is always the TLS exporter value of the session that carries the
+request.
 
 ## Security Properties
 
@@ -509,36 +461,110 @@ Behavior depends on which optional fields are provided:
 1. **Enclave identity** — PCR verification ensures the client is communicating
    with the exact expected enclave image.
 2. **Session binding** — The `user_data` field in the attestation document
-   cryptographically binds the attestation to the specific ECDH session (both
-   public keys + VK).
-3. **Input confidentiality** — Client inputs are encrypted with AES-128-GCM
-   (SK) and can only be decrypted inside the enclave.
-4. **Output confidentiality & authenticity** — Enclave outputs are returned as
-   AES-128-GCM (MK). A network attacker (or the untrusted proxy) cannot modify
-   ciphertexts without detection by the client.
-5. **Session close authentication** — Session close uses a challenge-response
-   protocol: the enclave issues a 32-byte random challenge, and the client must
-   respond with `HMAC-SHA256(SK, challenge)`. Since SK is derived from the ECDH
-   shared secret, only the legitimate client (who participated in the key
-   exchange) can compute the correct response. This prevents an attacker who
-   has observed the session ID from forcibly closing the session (DoS).
-6. **Forward secrecy** — Ephemeral ECDH keypairs are generated per session;
-   compromising one session does not affect others.
+   cryptographically binds the attestation to the specific TLS session
+   (through the TLS exporter value). The session therefore terminates inside
+   the attested enclave, not at the proxy or any other intermediary.
+3. **Confidentiality & integrity** — Requests and responses are protected by
+   the TLS 1.3 record layer. A network attacker (or the untrusted proxy) can
+   neither read them nor modify them without detection.
+4. **Post-quantum cryptography** — The key exchange uses the post-quantum hybrid
+   X25519MLKEM768. Traffic recorded today stays confidential even if the attacker
+   later obtains a cryptographically relevant quantum computer.
+   See also [Limitations](#limitations).
+5. **Session isolation** — Each session is a separate TLS session with its own
+   keys. Only the two endpoints of a session can issue requests or read
+   responses within it.
+6. **Forward secrecy** — Ephemeral key shares are generated per TLS session,
+   and session resumption is disabled; compromising one session does not
+   affect others.
 7. **Hardware-rooted trust** — The attestation document is signed by the Nitro
    Hypervisor via the Nitro Secure Module, whose certificate chain roots to the
    AWS Nitro Enclaves root CA.
    The Nitro hypervisor is secure-booted with the aid of the hardware
    components of the Nitro System.
 
+### Limitations
+
+- **Authentication is not post-quantum** — The attestation document and its
+  certificate chain are currently signed with ECDSA P-384, as defined by AWS
+  Nitro Enclaves. Only the confidentiality of the TLS session is protected
+  against quantum attackers; an attacker could, in principle, forge these
+  signatures while a session is being established could impersonate an enclave.
+- **Availability** — The proxy relays every byte and can drop or close
+  connections at will. As with TEEs, the threat model of Nitro Enclaves excludes
+  such availability attacks.
+
 ### Trust Assumptions
 
 - The **AWS Nitro hypervisor and NSM** are trusted to correctly isolate the
   enclave and produce authentic attestation documents.
-- The **proxy is untrusted** — it can observe encrypted traffic but cannot
-  decrypt or tamper with it (integrity is ensured by GCM authentication tags
-  and attestation verification).
+- The **proxy is untrusted** — it relays TLS records but cannot decrypt or
+  tamper with them (integrity is ensured by the TLS record protection and
+  attestation verification).
 - The **client** trusts the AWS Nitro root CA certificate (`root.pem`) obtained
-  from AWS.
+  from AWS, and sends nothing confidential before the attestation verification
+  succeeds.
+
+## Major Changes (v0.2.0)
+
+Earlier versions of Humane-RAFW-NE built the secure channel at the application
+layer: the client and the enclave ran an ECDH key exchange through JSON messages,
+derived their own keys, and encrypted individual values. The current protocol
+delegates the channel to TLS 1.3 and binds the attestation to the TLS session
+instead. This section summarizes the differences.
+
+### From ECDH to TLS Exporter Binding
+
+| Aspect | ECDH-based protocol | Current protocol |
+| ------ | ------------------- | ---------------- |
+| Key exchange | Ephemeral ECDH on NIST P-256, carried by the `init` and `key-exchange` messages | TLS 1.3 handshake with X25519MLKEM768 |
+| Keys | SK, MK, and VK derived by the application as `HMAC-SHA256(shared_secret, label)` | Derived and held by the TLS stack |
+| Payload protection | AES-128-GCM applied by the application to each value (SK for requests, MK for responses) | TLS record layer, covering whole messages |
+| Attestation binding | `user_data = SHA-256(client_pub \|\| enclave_pub \|\| VK)` | `user_data = exporter` |
+| Session | Identified by a `session_id` issued by the enclave | The TLS session itself |
+| Session close | Challenge-response with `HMAC-SHA256(SK, challenge)` | TLS `close_notify` alert |
+| Client ↔ Proxy | One HTTP `POST` per message | One TCP connection per session, relayed as-is |
+| Enclave entropy | Session IDs, nonces, and ECDH private keys taken from NSM random bytes | Attestation nonces taken from NSM random bytes; TLS key material generated by the random generator of AWS-LC |
+
+The application no longer derives keys or performs encryption of its own.
+VK, whose only purpose was to tie the attestation document to the key
+exchange, is superseded by the TLS exporter value: both are secrets that only
+the two endpoints of the key exchange can compute, and the exporter value
+additionally covers the whole handshake transcript.
+
+#### Messages
+
+| Message | Change |
+| ------- | ------ |
+| `init` | Removed. A session starts with the TLS handshake. |
+| `key-exchange` | Removed. The attestation document is obtained with `attest`. |
+| `attest` | `session_id` and `user_data_b64` removed; `nonce_b64` unchanged. |
+| `add` | `session_id` removed. `x`, `y`, and `sum` are plain `u32` values instead of `EncryptedBlob`. |
+| `close-challenge`, `close`, `close-ok` | Removed. The client closes the TLS session. |
+| `EncryptedBlob` | Removed. |
+
+`attest` no longer accepts `user_data_b64`: `user_data` is reserved for the
+session binding. If the enclave attested to `user_data` chosen by the
+requester, an attacker in the middle could ask it for a document carrying the
+exporter value of the attacker's own TLS session with the client, which would
+defeat the binding.
+
+#### Transport
+
+- The client connects to the proxy with plain TCP and speaks TLS to the
+  enclave, instead of sending one HTTP `POST /` request per message.
+- The 4-byte length-prefixed framing, formerly used only between the proxy and
+  the enclave, now frames the messages inside the TLS session.
+
+#### Command-Line Arguments
+
+| Component | Change |
+| --------- | ------ |
+| Proxy | `--vsock-buffer-size` removed. `--ip` and `--port` now bind a TCP listener instead of an HTTP server. |
+| Enclave | `--vsock-buffer-size` replaced by `--max-request-size`. |
+
+`client-configs.json` keeps its format; `server-ip` and `server-port` now
+designate the TCP endpoint of the proxy.
 
 ## References
 
@@ -569,6 +595,9 @@ Behavior depends on which optional fields are provided:
   In *Proceedings of Computer Aided Verification. CAV 2018.*
   Lecture Notes in Computer Science, Vol. 10982. Springer Cham, 2018.
   DOI: [10.1007/978-3-319-96142-2_28](https://doi.org/10.1007/978-3-319-96142-2_28)
+- K. Kwiatkowski, P. Kampanakis, B. Westerbaan, and D. Stebila.
+  [Post-quantum hybrid ECDHE-MLKEM Key Agreement for TLSv1.3](https://datatracker.ietf.org/doc/draft-ietf-tls-ecdhe-mlkem/),
+  IETF Internet-Draft.
 - Dominic Mulligan (AWS).
   Nitro Isolation Engine: formally verifying a production hypervisor,
   *Logic and Semantics Seminar (Computer Laboratory)*.
@@ -577,8 +606,20 @@ Behavior depends on which optional fields are provided:
   *Isabelle/HOL — A Proof Assistant for Higher-Order Logic*,
   Springer-Verlag Berlin Heidelberg, 2002.
   DOI: [10.1007/3-540-45949-9](https://doi.org/10.1007/3-540-45949-9)
+- NIST.
+  [Module-Lattice-Based Key-Encapsulation Mechanism Standard](https://doi.org/10.6028/NIST.FIPS.203),
+  FIPS 203, 2024.
+- E. Rescorla.
+  [Keying Material Exporters for Transport Layer Security (TLS)](https://www.rfc-editor.org/rfc/rfc5705),
+  RFC 5705, 2010.
+- E. Rescorla.
+  [The Transport Layer Security (TLS) Protocol Version 1.3](https://www.rfc-editor.org/rfc/rfc8446),
+  RFC 8446, 2018.
 - Tim Sheard, Aaron Stump, and Stephanie Weirich.
   Language-based verification will change the world.
   In *Proceedings of FoSER '10.*
   Association for Computing Machinery, New York, NY, USA, 343–348, 2010.
   DOI: [10.1145/1882362.1882432](https://doi.org/10.1145/1882362.1882432)
+- S. Whited.
+  [Channel Bindings for TLS 1.3](https://www.rfc-editor.org/rfc/rfc9266),
+  RFC 9266, 2022.
