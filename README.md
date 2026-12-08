@@ -1,11 +1,11 @@
 # Humane Remote Attestation Framework for AWS Nitro Enclaves (Humane-RAFW-NE)
 
-![SemVer](https://img.shields.io/badge/Humane--RAFW--NE-0.1.0-blue)
+![SemVer](https://img.shields.io/badge/Humane--RAFW--NE-0.2.0-blue)
 ![MSRV](https://img.shields.io/badge/MSRV-1.90.0-blue)
 [![License](https://img.shields.io/badge/License-MIT-red)](/LICENSE)
 
 This repository demonstrates a minimal end-to-end flow for AWS Nitro Enclaves:
-**ECDH key exchange → remote attestation → API call via secure channel**.
+**post-quantum TLS handshake → remote attestation → API call via secure channel**.
 
 ## Compatibility
 
@@ -15,7 +15,7 @@ This repository demonstrates a minimal end-to-end flow for AWS Nitro Enclaves:
 - **Instance type**: any Nitro Enclaves capable EC2 instance
   - See [Parent instance requirements](https://docs.aws.amazon.com/enclaves/latest/user/nitro-enclave.html#nitro-enclave-reqs)
   - Both x86_64 and AArch64 are supported
-- **AMI**: Ubuntu 24.04 / 25.10
+- **AMI**: Ubuntu 24.04 / 25.10 / 26.04
   - If you use other Linux distributions, manually setup the parent VM following
     the [Nitro CLI documentation](https://github.com/aws/aws-nitro-enclaves-cli)
 
@@ -34,46 +34,39 @@ Client can run on a different machine and connect to the Proxy over the network.
 
 ### Parent VM (AWS EC2 instance)
 
-#### Ubuntu 24.04 (x86_64)
-
-- **Instance type**: `c5.xlarge`
-  - vCPUs: 4
-  - Memory: 8 GiB
-  - CPU arch: x86_64
-- **AMI**: Ubuntu Server 24.04 LTS
-  - AMI ID: `ami-06e3c045d79fd65d9`
-- **Storage**: 64 GiB gp3
-- **Kernel**: 6.14.0-1018-aws
-- **Nitro Enclaves**: Enabled
-- **Nitro Enclaves CLI / driver**: v1.4.4
-
-#### Ubuntu 24.04 (AArch64)
+#### Ubuntu 26.04 (AArch64)
 
 - **Instance type**: `m6g.xlarge`
   - vCPUs: 4
   - Memory: 16 GiB
   - CPU arch: AArch64
-- **AMI**: Ubuntu Server 24.04 LTS
-  - AMI ID: `ami-01da1dbf9ea3a6ee6`
+- **AMI**: Ubuntu Server 26.04 LTS
 - **Storage**: 64 GiB gp3
-- **Kernel**: 6.14.0-1018-aws
+- **Kernel**: 7.0.0-1010-aws
 - **Nitro Enclaves**: Enabled
-- **Nitro Enclaves CLI / driver**: v1.4.4
+- **Nitro Enclaves CLI**: v1.4.5
+- **Nitro Enclaves driver**: in-tree kernel module (`nitro_enclaves`)
 
 ### Nitro Enclave (inside the parent VM)
 
-- **OS**: Debian 12
+- **OS**: Debian 13
 - **Allocated vCPUs**: 2
-- **Allocated Memory**: 512 MiB
+- **Allocated Memory**: 1024 MiB (512 MiB requested)
 
 ## Architecture
 
 Humane-RAFW-NE consists of the following components:
 
-- `enclave/` (+ `Dockerfile`): Enclave application (listens on vsock port)
-- `proxy/`: untrusted HTTP → vsock proxy (listens on HTTP, forwards to vsock port)
-- `client/`: Client app (POSTs JSON to the proxy, verifies attestation, then
-  calls the "add two integers" API)
+- `enclave/` (+ `Dockerfile`): Enclave application (TLS server, listens on
+  vsock port)
+- `proxy/`: untrusted TCP → vsock proxy (listens on TCP, relays the TLS byte
+  stream to vsock port)
+- `client/`: Client app (establishes a TLS session with the enclave through
+  the proxy, verifies attestation, then calls the "add two integers" API)
+
+The client and the enclave talk over TLS 1.3 with the post-quantum hybrid key
+exchange X25519MLKEM768. The attestation document is bound to the TLS session
+through the TLS exporter value.
 
 By default, the proxy listens on localhost `127.0.0.1:8080`. See [Configuration](#configuration)
 to change this.
@@ -173,7 +166,7 @@ make build-client
 make run-client
 ```
 
-After ECDH key exchange and attestation verification, the client calls the
+After the TLS handshake and attestation verification, the client calls the
 Enclave's "add two integers" API and then closes the session.
 
 ### Cleanup
@@ -194,20 +187,19 @@ docker rmi rafwne-enclave
 
 ### Proxy arguments
 
-| Argument               | Description           | Default     |
-| ---------------------- | --------------------- | ----------- |
-| `--ip`                 | HTTP server bind IP   | `127.0.0.1` |
-| `--port`               | HTTP server port      | `8080`      |
-| `--cid`                | Enclave CID           | `16`        |
-| `--vsock-port`         | vsock port            | `5000`      |
-| `--vsock-buffer-size`  | Buffer size (bytes)   | `8192`      |
+| Argument       | Description        | Default     |
+| -------------- | ------------------ | ----------- |
+| `--ip`         | TCP server bind IP | `127.0.0.1` |
+| `--port`       | TCP server port    | `8080`      |
+| `--cid`        | Enclave CID        | `16`        |
+| `--vsock-port` | vsock port         | `5000`      |
 
 ### Enclave arguments
 
-| Argument              | Description         | Default |
-| --------------------- | ------------------- | ------- |
-| `--vsock-port`        | vsock port          | `5000`  |
-| `--vsock-buffer-size` | Buffer size (bytes) | `8192`  |
+| Argument             | Description                  | Default |
+| -------------------- | ---------------------------- | ------- |
+| `--vsock-port`       | vsock port                   | `5000`  |
+| `--max-request-size` | Maximum request size (bytes) | `8192`  |
 
 ### Client configuration (`client-configs.json`)
 
@@ -247,5 +239,5 @@ Note that rebuilding the enclave image will change PCR values.
 | `ENCLAVE_CID`       | Enclave CID                    | `16`        |
 | `ENCLAVE_MEMORY`    | Allocated memory for enclaves  | `512`       |
 | `ENCLAVE_CPU_COUNT` | Reserved CPU count for enclaves| `2`         |
-| `SERVER_IP`         | HTTP server bind IP            | `127.0.0.1` |
-| `SERVER_PORT`       | HTTP server port               | `8080`      |
+| `SERVER_IP`         | TCP server bind IP             | `127.0.0.1` |
+| `SERVER_PORT`       | TCP server port                | `8080`      |

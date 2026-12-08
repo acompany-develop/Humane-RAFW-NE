@@ -13,15 +13,8 @@ sudo apt-get install -y build-essential git clang libclang-dev llvm-dev linux-mo
 curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y
 source "$HOME/.cargo/env"
 
-# Install Nitro Enclaves driver and CLI
-git clone https://github.com/aws/aws-nitro-enclaves-cli -b v1.4.4
-
-pushd aws-nitro-enclaves-cli/drivers/virt/nitro_enclaves
-	sudo make
-	sudo mkdir -p "/usr/lib/modules/$KERNEL_VERSION/kernel/drivers/virt/nitro_enclaves/"
-	sudo cp nitro_enclaves.ko "/usr/lib/modules/$KERNEL_VERSION/kernel/drivers/virt/nitro_enclaves/nitro_enclaves.ko"
-	sudo insmod "/usr/lib/modules/$KERNEL_VERSION/kernel/drivers/virt/nitro_enclaves/nitro_enclaves.ko"
-popd
+# Install Nitro Enclaves CLI
+git clone https://github.com/aws/aws-nitro-enclaves-cli -b v1.4.5
 
 pushd aws-nitro-enclaves-cli
 	export NITRO_CLI_INSTALL_DIR=/

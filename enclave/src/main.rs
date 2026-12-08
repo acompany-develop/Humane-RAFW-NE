@@ -1,15 +1,18 @@
 // SPDX-License-Identifier: MIT
 
-//! This module provides a handler for the vsock connection with the parent VM.
+//! This module provides a TLS server on top of the vsock connection with the parent VM.
 
 use anyhow::Result;
+use base64::{Engine as _, engine::general_purpose::STANDARD as B64};
 use clap::Parser;
+use rustls::{ServerConfig, ServerConnection, StreamOwned};
 use std::io::{Read, Write};
+use std::sync::Arc;
+use std::thread;
 use vsock::{VMADDR_CID_ANY, VsockAddr, VsockListener, VsockStream};
 
-mod crypto;
 mod nsm;
-mod session;
+mod tls;
 mod types;
 
 const LENGTH_PREFIX_SIZE: usize = 4;
@@ -21,28 +24,50 @@ struct Args {
     #[arg(long, default_value_t = 5000)]
     vsock_port: u32,
 
-    /// Vsock buffer size in bytes.
+    /// Maximum size of a request message in bytes.
     #[arg(long, default_value_t = 8192)]
-    vsock_buffer_size: usize,
+    max_request_size: usize,
 }
 
 fn main() -> Result<()> {
     let args = Args::parse();
+    let tls_config = tls::server_config()?;
     let addr = VsockAddr::new(VMADDR_CID_ANY, args.vsock_port);
     let listener = VsockListener::bind(&addr)?;
-    let max_request_size = args.vsock_buffer_size - LENGTH_PREFIX_SIZE;
+    let max_request_size = args.max_request_size;
 
     loop {
-        let (mut stream, _) = listener.accept()?;
-        let _ = handle_vsock_stream(&mut stream, max_request_size);
+        let (stream, _) = listener.accept()?;
+        let tls_config = Arc::clone(&tls_config);
+        // A TLS session lives as long as its vsock connection, so serve each one
+        // on its own thread to keep a slow peer from blocking the others.
+        thread::spawn(move || {
+            if let Err(e) = handle_vsock_stream(stream, tls_config, max_request_size) {
+                eprintln!("connection error: {e:#}");
+            }
+        });
     }
 }
 
-pub(crate) fn handle_vsock_stream(stream: &mut VsockStream, max_request_size: usize) -> Result<()> {
+pub(crate) fn handle_vsock_stream(
+    mut stream: VsockStream,
+    tls_config: Arc<ServerConfig>,
+    max_request_size: usize,
+) -> Result<()> {
+    // The parent VM only relays bytes: TLS terminates here, inside the enclave.
+    let mut conn = ServerConnection::new(tls_config)?;
+    while conn.is_handshaking() {
+        conn.complete_io(&mut stream)?;
+    }
+
+    // Fixed for the lifetime of the session; goes into every attestation document.
+    let binding = tls::attestation_binding(&conn)?;
+
+    let mut tls = StreamOwned::new(conn, stream);
     loop {
         // Read 4-byte big-endian length prefix
         let mut len_buf = [0u8; LENGTH_PREFIX_SIZE];
-        match stream.read_exact(&mut len_buf) {
+        match tls.read_exact(&mut len_buf) {
             Ok(()) => {}
             Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => {
                 break;
@@ -51,219 +76,82 @@ pub(crate) fn handle_vsock_stream(stream: &mut VsockStream, max_request_size: us
         }
         let req_len = u32::from_be_bytes(len_buf) as usize;
 
+        // The stream cannot be resynchronized without reading the oversized
+        // body, so report the error and drop the connection.
         if req_len > max_request_size {
             let response = types::Response::Error {
                 error: format!("request too large: {} > {}", req_len, max_request_size),
             };
-            let response_str = response.to_json()?;
-            write_response(stream, response_str.as_bytes())?;
-            continue;
+            write_response(&mut tls, &response)?;
+            break;
         }
 
         // Read the exact amount of request data
         let mut buffer = vec![0u8; req_len];
-        stream.read_exact(&mut buffer)?;
+        tls.read_exact(&mut buffer)?;
 
         let request_str = String::from_utf8_lossy(&buffer);
-        let request = match types::Request::from_json(&request_str) {
-            Ok(r) => r,
-            Err(e) => {
-                let response = types::Response::Error {
-                    error: format!("invalid request: {e}"),
-                };
-                let response_str = response.to_json()?;
-                write_response(stream, response_str.as_bytes())?;
-                continue;
+        let response = match types::Request::from_json(&request_str) {
+            Ok(request) => {
+                handle_request(request, &binding).unwrap_or_else(|e| types::Response::Error {
+                    error: e.to_string(),
+                })
             }
+            Err(e) => types::Response::Error {
+                error: format!("invalid request: {e}"),
+            },
         };
+        write_response(&mut tls, &response)?;
+    }
 
-        match request {
-            types::Request::Init => {
-                let sess = session::new_session()?;
-                let response = types::Response::Init {
-                    session_id: sess.session_id.clone(),
-                    enclave_pubkey_b64: crypto::b64_encode(&sess.enclave_pub),
-                };
-                session::insert_session(sess)?;
-                let response_str = response.to_json()?;
-                write_response(stream, response_str.as_bytes())?;
-            }
-            types::Request::KeyExchange {
-                session_id,
-                client_pubkey_b64,
-            } => {
-                let mut sess = session::take_session(&session_id)?;
-                let client_pub = crypto::b64_decode(&client_pubkey_b64)?;
+    tls.conn.send_close_notify();
+    let _ = tls.flush();
+    Ok(())
+}
 
-                let enclave_priv = sess
-                    .enclave_priv
-                    .take()
-                    .ok_or_else(|| anyhow::anyhow!("session already completed key exchange"))?;
-
-                let shared = session::ecdh_shared_secret(enclave_priv, &client_pub)?;
-
-                let sk = crypto::derive_key(&shared, b"SK");
-                let mk = crypto::derive_key(&shared, b"MK");
-                let vk = crypto::derive_key(&shared, b"VK");
-
-                sess.client_pub = Some(client_pub);
-                sess.sk = Some(sk);
-                sess.mk = Some(mk);
-                sess.vk = Some(vk);
-
-                let user_data = session::session_user_data(&sess)?;
-                let nonce = {
+fn handle_request(
+    request: types::Request,
+    binding: &[u8; tls::EXPORTER_LEN],
+) -> Result<types::Response> {
+    match request {
+        types::Request::Attest { nonce_b64 } => {
+            let nonce = match nonce_b64 {
+                Some(nc) => B64.decode(nc)?,
+                None => {
                     let rnd = nsm::get_random()?;
                     if rnd.len() >= 64 {
                         rnd[..64].to_vec()
                     } else {
                         rnd
                     }
-                };
-
-                let doc = nsm::get_attestation_document(user_data, nonce)?;
-                let response = types::Response::KeyExchange {
-                    attestation_document_b64: crypto::b64_encode(&doc),
-                };
-                session::put_session(sess)?;
-                let response_str = response.to_json()?;
-                write_response(stream, response_str.as_bytes())?;
-            }
-            types::Request::Add { session_id, x, y } => {
-                let sess = session::get_session(&session_id)?;
-                let sk = sess
-                    .sk
-                    .as_ref()
-                    .ok_or_else(|| anyhow::anyhow!("SK not set"))?;
-                let mk = sess
-                    .mk
-                    .as_ref()
-                    .ok_or_else(|| anyhow::anyhow!("MK not set"))?;
-
-                let x_nonce = crypto::b64_decode(&x.nonce_b64)?;
-                let x_ct = crypto::b64_decode(&x.ciphertext_b64)?;
-                let y_nonce = crypto::b64_decode(&y.nonce_b64)?;
-                let y_ct = crypto::b64_decode(&y.ciphertext_b64)?;
-
-                let x_pt = crypto::aes128gcm_decrypt(&sk[..16], &x_nonce, &x_ct)?;
-                let y_pt = crypto::aes128gcm_decrypt(&sk[..16], &y_nonce, &y_ct)?;
-                let x_u32 = crypto::u32_from_le_bytes(&x_pt)?;
-                let y_u32 = crypto::u32_from_le_bytes(&y_pt)?;
-
-                let sum = x_u32
-                    .checked_add(y_u32)
-                    .ok_or_else(|| anyhow::anyhow!("u32 overflow"))?;
-                let sum_pt = crypto::u32_to_le_bytes(sum);
-
-                let sum_nonce = {
-                    let rnd = nsm::get_random()?;
-                    if rnd.len() < 12 {
-                        return Err(anyhow::anyhow!("NSM random too short for nonce"));
-                    }
-                    rnd[..12].to_vec()
-                };
-                let sum_ct = crypto::aes128gcm_encrypt(&mk[..16], &sum_nonce, &sum_pt)?;
-
-                let response = types::Response::Add {
-                    sum: types::EncryptedBlob {
-                        nonce_b64: crypto::b64_encode(&sum_nonce),
-                        ciphertext_b64: crypto::b64_encode(&sum_ct),
-                    },
-                };
-                let response_str = response.to_json()?;
-                write_response(stream, response_str.as_bytes())?;
-            }
-            types::Request::Attest {
-                session_id,
-                user_data_b64,
-                nonce_b64,
-            } => {
-                let (user_data, nonce) = match (user_data_b64, nonce_b64) {
-                    (Some(ud), Some(nc)) => (crypto::b64_decode(&ud)?, crypto::b64_decode(&nc)?),
-                    (ud_opt, nc_opt) => {
-                        let sid = session_id.ok_or_else(|| {
-                            anyhow::anyhow!(
-                                "session_id is required when user_data/nonce not fully provided"
-                            )
-                        })?;
-                        let sess = session::get_session(&sid)?;
-                        let ud = match ud_opt {
-                            Some(ud) => crypto::b64_decode(&ud)?,
-                            None => session::session_user_data(&sess)?,
-                        };
-                        let nc = match nc_opt {
-                            Some(nc) => crypto::b64_decode(&nc)?,
-                            None => {
-                                let rnd = nsm::get_random()?;
-                                if rnd.len() >= 64 {
-                                    rnd[..64].to_vec()
-                                } else {
-                                    rnd
-                                }
-                            }
-                        };
-                        (ud, nc)
-                    }
-                };
-
-                let doc = nsm::get_attestation_document(user_data, nonce)?;
-                let response = types::Response::Attest {
-                    attestation_document_b64: crypto::b64_encode(&doc),
-                };
-                let response_str = response.to_json()?;
-                write_response(stream, response_str.as_bytes())?;
-            }
-            types::Request::CloseChallenge { session_id } => {
-                let sess = session::get_session(&session_id)?;
-                // Require key exchange to have completed (SK must exist)
-                if sess.sk.is_none() {
-                    return Err(anyhow::anyhow!("key exchange not completed"));
                 }
-                let challenge = session::set_close_challenge(&session_id)?;
-                let response = types::Response::CloseChallenge {
-                    challenge_b64: crypto::b64_encode(&challenge),
-                };
-                let response_str = response.to_json()?;
-                write_response(stream, response_str.as_bytes())?;
-            }
-            types::Request::Close {
-                session_id,
-                response_b64,
-            } => {
-                let sess = session::get_session(&session_id)?;
-                let sk = sess
-                    .sk
-                    .as_ref()
-                    .ok_or_else(|| anyhow::anyhow!("SK not set"))?;
-                let challenge = sess
-                    .close_challenge
-                    .as_ref()
-                    .ok_or_else(|| anyhow::anyhow!("no pending close challenge"))?;
+            };
 
-                // Verify: response == HMAC-SHA256(SK, challenge)
-                let expected = crypto::hmac_sha256(sk, challenge);
-                let actual = crypto::b64_decode(&response_b64)?;
-                if expected != actual {
-                    return Err(anyhow::anyhow!(
-                        "close challenge-response verification failed"
-                    ));
-                }
-
-                session::delete_session(&session_id)?;
-                let response = types::Response::CloseOk {};
-                let response_str = response.to_json()?;
-                write_response(stream, response_str.as_bytes())?;
-            }
+            // user_data = TLS exporter of this session. It is never taken from the
+            // request: an attestation over peer-chosen user_data would let a
+            // man-in-the-middle obtain a document matching its own session with
+            // the client.
+            let doc = nsm::get_attestation_document(binding.to_vec(), nonce)?;
+            Ok(types::Response::Attest {
+                attestation_document_b64: B64.encode(&doc),
+            })
+        }
+        types::Request::Add { x, y } => {
+            let sum = x
+                .checked_add(y)
+                .ok_or_else(|| anyhow::anyhow!("u32 overflow"))?;
+            Ok(types::Response::Add { sum })
         }
     }
-
-    Ok(())
 }
 
 /// Write response with 4-byte big-endian length prefix.
-fn write_response(stream: &mut VsockStream, data: &[u8]) -> Result<()> {
-    let len = data.len() as u32;
-    stream.write_all(&len.to_be_bytes())?;
-    stream.write_all(data)?;
+fn write_response(stream: &mut impl Write, response: &types::Response) -> Result<()> {
+    let data = response.to_json()?;
+    let mut frame = Vec::with_capacity(LENGTH_PREFIX_SIZE + data.len());
+    frame.extend_from_slice(&(data.len() as u32).to_be_bytes());
+    frame.extend_from_slice(data.as_bytes());
+    stream.write_all(&frame)?;
+    stream.flush()?;
     Ok(())
 }

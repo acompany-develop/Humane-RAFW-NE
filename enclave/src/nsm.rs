@@ -15,6 +15,7 @@ pub(crate) fn get_random() -> Result<Vec<u8>> {
     let request = Request::GetRandom {};
 
     let response = driver::nsm_process_request(nsm_fd, request);
+    driver::nsm_exit(nsm_fd);
 
     match response {
         Response::GetRandom { random } => Ok(random),
@@ -37,6 +38,7 @@ pub(crate) fn get_attestation_document(user_data: Vec<u8>, nonce: Vec<u8>) -> Re
     };
 
     let response = driver::nsm_process_request(nsm_fd, request);
+    driver::nsm_exit(nsm_fd);
 
     match response {
         Response::Attestation { document } => Ok(document),

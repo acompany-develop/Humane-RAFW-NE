@@ -15,7 +15,7 @@ base64.workspace = true
 hex.workspace = true
 minicbor = { workspace = true, features = ["std"] }
 openssl.workspace = true
+rustls = { workspace = true, features = ["aws_lc_rs", "std"] }
 serde = { workspace = true, features = ["derive"] }
 serde_json.workspace = true
-ureq.workspace = true
 x509-parser.workspace = true

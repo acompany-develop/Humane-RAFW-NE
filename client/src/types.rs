@@ -5,62 +5,19 @@
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct EncryptedBlob {
-    pub nonce_b64: String,
-    pub ciphertext_b64: String,
-}
-
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "kebab-case")]
 pub enum Request {
-    Init,
-    KeyExchange {
-        session_id: String,
-        client_pubkey_b64: String,
-    },
-    Add {
-        session_id: String,
-        x: EncryptedBlob,
-        y: EncryptedBlob,
-    },
-    CloseChallenge {
-        session_id: String,
-    },
-    Close {
-        session_id: String,
-        response_b64: String,
-    },
-    Attest {
-        session_id: Option<String>,
-        user_data_b64: Option<String>,
-        nonce_b64: Option<String>,
-    },
+    Attest { nonce_b64: Option<String> },
+    Add { x: u32, y: u32 },
 }
 
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "kebab-case")]
 pub enum Response {
-    Init {
-        session_id: String,
-        enclave_pubkey_b64: String,
-    },
-    KeyExchange {
-        attestation_document_b64: String,
-    },
-    Add {
-        sum: EncryptedBlob,
-    },
-    CloseChallenge {
-        challenge_b64: String,
-    },
-    CloseOk {},
-    Attest {
-        attestation_document_b64: String,
-    },
-    Error {
-        error: String,
-    },
+    Attest { attestation_document_b64: String },
+    Add { sum: u32 },
+    Error { error: String },
 }
 
 impl Request {

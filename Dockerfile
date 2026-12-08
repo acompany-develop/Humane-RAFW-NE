@@ -1,4 +1,4 @@
-FROM rust:1.90-bookworm AS builder
+FROM rust:1.100-trixie AS builder
 WORKDIR /workspace
 
 # Native deps + CA certs
@@ -17,7 +17,7 @@ COPY . /workspace
 RUN cargo build --release -p rafwne-enclave
 
 # Minimal runtime image
-FROM debian:bookworm-slim AS runtime
+FROM debian:trixie-slim AS runtime
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
     ca-certificates \

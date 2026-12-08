@@ -10,6 +10,5 @@ repository.workspace = true
 [dependencies]
 anyhow.workspace = true
 clap = { workspace = true, features = ["derive"] }
-tiny_http.workspace = true
 vsock.workspace = true
 
