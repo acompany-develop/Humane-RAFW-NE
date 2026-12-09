@@ -10,12 +10,8 @@ members = [
 version = "0.2.0"
 edition = "2024"
 rust-version = "1.90.0"
-authors = ["Acompany Co., Ltd."]
 license = "MIT"
 repository = "https://github.com/acompany-develop/Humane-RAFW-NE"
-description = "Remote Attestation Framework for AWS Nitro Enclaves"
-readme = "README.md"
-exclude = [".gitignore", ".github/*"]
 
 [workspace.dependencies]
 anyhow = "1.0.100"
