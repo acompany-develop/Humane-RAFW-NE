@@ -28,7 +28,6 @@ jobs:
   test:
     name: test ${{ matrix.toolchain }} (${{ matrix.os }})
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 20
     strategy:
       fail-fast: false
       matrix:
@@ -39,17 +38,17 @@ jobs:
             runner: ubuntu-latest
             target: x86_64-unknown-linux-gnu
           - os: linux-arm64
-            runner: ubuntu-24.04-arm
+            runner: ubuntu-26.04-arm
             target: aarch64-unknown-linux-gnu
           - os: macos-x64
-            runner: macos-15-intel
+            runner: macos-26-intel
             target: x86_64-apple-darwin
           - os: macos-arm64
             runner: macos-latest
             target: aarch64-apple-darwin
     steps:
-      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
-      - uses: actions-rust-lang/setup-rust-toolchain@150fca883cd4034361b621bd4e6a9d34e5143606 # v1.15.4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 # v2.0.1
         with:
           toolchain: ${{ matrix.toolchain }}
           target: ${{ matrix.target }}
